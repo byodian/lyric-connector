@@ -527,8 +527,8 @@ namespace LyricConnector
         private const int TourSelectDevice = 2;
         private const int TourConnectDevice = 3;
         private const int StaleBluetoothPairingFailureThreshold = 3;
-        private const string DefaultConnectionGuideDescription = "首次连接时，先与 iPhone 完成蓝牙配对；返回后刷新设备列表并选择 iPhone，再点击连接。连接失败时可检查蓝牙状态后重试。";
-        private const string StaleBluetoothPairingInstructions = "连接连续失败，可能是 Windows 保存的旧配对状态失效。请打开 Windows 蓝牙设置，移除或忽略 iPhone；如果 iPhone 仍保存这台电脑，也请在手机蓝牙设置中忽略它。然后重新配对，返回应用刷新设备列表并重试连接。";
+        private const string DefaultConnectionGuideDescription = "首次连接时，先与 iPhone 完成蓝牙配对；返回后刷新设备列表并选择 iPhone，再点击连接。连接失败时，可先用“重置并刷新”清除应用保存的设备信息，再重新选择连接。";
+        private const string StaleBluetoothPairingInstructions = "连接连续失败，可能是保存的设备状态失效。先点击“重置并刷新”，重新选择 iPhone 后再试。如果仍无法读取，请打开 Windows 蓝牙设置移除或忽略 iPhone；如果 iPhone 仍保存这台电脑，也请在手机蓝牙设置中忽略它，然后重新配对。";
         private readonly PlaybackModel model = new PlaybackModel(Stopwatch.Frequency);
         private readonly DesktopSettings settings;
         private readonly string settingsPath;
@@ -623,6 +623,7 @@ namespace LyricConnector
         private bool reconnectAttemptInProgress;
         private bool manuallyDisconnected;
         private bool connectionBusy;
+        private bool connectionResetInProgress;
         private bool refreshingDevices;
         private bool staleBluetoothPairingRepairRequired;
         private int staleBluetoothPairingFailureCount;
@@ -927,7 +928,8 @@ namespace LyricConnector
                 }
             };
             devices.Margin = new Thickness(0, 0, 8, 0);
-            refreshDevices = Button("刷新", async delegate { await RefreshDevicesAsync(false); });
+            refreshDevices = Button("重置并刷新", async delegate { await ResetAndRefreshDevicesAsync(); });
+            refreshDevices.ToolTip = "断开应用连接，清除保存的 iPhone 设备 ID 并刷新列表；不会删除 Windows 蓝牙配对。";
             connect = Button("连接", async delegate
             {
                 if (activeSource != null || connectionBusy) await DisconnectAsync();
@@ -2178,14 +2180,15 @@ namespace LyricConnector
 
         private void UpdateConnectionControls()
         {
-            devices.IsEnabled = !refreshingDevices && !connectionBusy && activeSource == null;
-            refreshDevices.IsEnabled = !refreshingDevices && !connectionBusy;
-            refreshDevices.Content = refreshingDevices ? "刷新中…" : "刷新";
+            devices.IsEnabled = !refreshingDevices && !connectionResetInProgress && !connectionBusy && activeSource == null;
+            refreshDevices.IsEnabled = !refreshingDevices && !connectionResetInProgress && !connectionBusy;
+            refreshDevices.Content = connectionResetInProgress ? "重置中…" : refreshingDevices ? "刷新中…" : "重置并刷新";
+            AutomationProperties.SetName(refreshDevices, refreshDevices.Content.ToString());
             connect.Tag = ControlTheme.Glyph(activeSource != null ? "disconnect" : "connect");
             if (connectionBusy)
                 connect.Content = activeSource != null ? "取消连接" : manuallyDisconnected ? "断开中…" : "连接中…";
             else connect.Content = activeSource != null ? "断开" : "连接";
-            connect.IsEnabled = !refreshingDevices
+            connect.IsEnabled = !refreshingDevices && !connectionResetInProgress
                 && ((!connectionTourActive || !connectionBusy) && activeSource != null
                     || (!connectionBusy && devices.SelectedItem != null));
             var connected = activeSource != null && !connectionBusy;
@@ -2241,9 +2244,43 @@ namespace LyricConnector
             return null;
         }
 
-        private async Task RefreshDevicesAsync(bool autoConnect)
+        private async Task ResetAndRefreshDevicesAsync()
         {
-            if (refreshingDevices) return;
+            if (refreshingDevices || connectionResetInProgress || connectionBusy) return;
+            connectionResetInProgress = true;
+            manuallyDisconnected = true;
+            reconnectTimer.Stop();
+            UpdateConnectionControls();
+            try
+            {
+                if (activeSource != null) await DisconnectAsync();
+                else
+                {
+                    connectionGeneration++;
+                    if (sourceCancellation != null) sourceCancellation.Cancel();
+                    await sourceTask;
+                }
+
+                settings.DeviceId = "";
+                staleBluetoothPairingFailureCount = 0;
+                staleBluetoothPairingRepairRequired = false;
+                connectionGuideDescription.Text = DefaultConnectionGuideDescription;
+                connectionGuidePanel.Visibility = Visibility.Collapsed;
+                if (connectionTourActive) connectionTourError = "";
+                devices.SelectedItem = null;
+                SaveSettings();
+                await RefreshDevicesAsync(false, false);
+            }
+            finally
+            {
+                connectionResetInProgress = false;
+                UpdateConnectionControls();
+            }
+        }
+
+        private async Task RefreshDevicesAsync(bool autoConnect, bool preserveDeviceSelection = true)
+        {
+            if (refreshingDevices || connectionResetInProgress && preserveDeviceSelection) return;
             refreshingDevices = true;
             if (connectionTourActive && connectionTourStep != TourConnectDevice) connectionTourError = "";
             var generation = connectionGeneration;
@@ -2254,10 +2291,11 @@ namespace LyricConnector
                 var found = await ListDevices(CancellationToken.None);
                 if (closing || generation != connectionGeneration) return;
                 devices.ItemsSource = found;
-                var target = FindCurrentDevice(found, null);
+                var target = preserveDeviceSelection ? FindCurrentDevice(found, null) : null;
                 devices.SelectedItem = target;
                 sourceStatus.Text = activeSource != null ? model.Status : found.Count == 0
-                    ? "未发现已配对设备，请先在 Windows 蓝牙设置中配对 iPhone。" : "选择 iPhone 后连接。";
+                    ? "未发现已配对设备，请先在 Windows 蓝牙设置中配对 iPhone。" : preserveDeviceSelection
+                        ? "选择 iPhone 后连接。" : "已清除应用保存的设备信息。请选择 iPhone 后点击“连接”；Windows 蓝牙配对保持不变。";
                 if (!autoConnect) AdvanceConnectionTourAfterDeviceRefresh(found.Count);
                 if (autoConnect)
                 {
